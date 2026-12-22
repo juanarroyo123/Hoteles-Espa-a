@@ -3992,7 +3992,7 @@ function render(mantenerPagina) {
       <td>${superficie}</td>
       <td>${roomsDisplay}</td>
       <td>${bedsDisplay}</td>
-      <td><span class="source-badge ${badgeClass}">${h.source||'Otro'}</span></td>
+      <td><span class="source-badge ${badgeClass}">${h.source||'Otro'}</span>${h.sin_confirmar?`<div title="No aparece en el portal desde el ${h.ultima_vez||''}" style="font-size:0.6rem;color:#b7791f;margin-top:3px">Sin confirmar</div>`:''}</td>
       <td title="${h.date||''}">${fechaRel}</td>
       <td class="hotel-row-price">${getEffectivePrecioStr(h)}</td>
       <td>

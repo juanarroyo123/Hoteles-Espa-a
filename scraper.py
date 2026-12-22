@@ -388,6 +388,9 @@ def init_driver_stealth():
         o.add_argument('--window-size=1920,1080')
         o.add_argument('--lang=es-ES')
         o.add_argument('--no-first-run')
+        # V2: que las paginas se pinten aunque la ventana quede tapada por otras.
+        o.add_argument('--disable-backgrounding-occluded-windows')
+        o.add_argument('--disable-renderer-backgrounding')
         o.add_argument('--no-default-browser-check')
         if _ci:
             o.add_argument('--headless=new')
@@ -428,6 +431,55 @@ def get_page(driver, url, wait=3):
 
 # ─── listings ─────────────────────────────────────────
 found_listings = []
+
+# ─── V2 (22/12/2026): modo prueba, diagnostico y motivos de parada ───
+# python scraper_v2.py --probar  -> prueba solo los portales arreglados.
+# No guarda la cache, no regenera la web y no sube nada a GitHub.
+MODO_PRUEBA = '--probar' in sys.argv
+DIAS_SIN_CONFIRMAR = 14   # dias sin verse para marcar un anuncio 'sin confirmar'
+DIAS_RETIRAR_SIN_CONFIRMAR = 60
+MOTIVOS = {}              # portal -> por que ha parado o fallado hoy
+
+def anotar(portal, motivo):
+    if motivo not in MOTIVOS.setdefault(portal, []):
+        MOTIVOS[portal].append(motivo)
+    print(f'  [{portal}] {motivo}')
+
+def guardar_diag(portal, html):
+    """Guarda la pagina que ha dado problemas en logs/diagnostico (no se sube)."""
+    try:
+        d = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs', 'diagnostico')
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, re.sub(r'[^A-Za-z]', '', portal) + '.html'), 'w', encoding='utf-8') as f:
+            f.write(html or '')
+    except Exception as e:
+        print(f'  (no se pudo guardar el diagnostico: {e})')
+
+def titulo_html(html):
+    m = re.search(r'<title[^>]*>(.*?)</title>', html or '', re.I | re.S)
+    return re.sub(r'\s+', ' ', m.group(1)).strip()[:90] if m else 'sin titulo'
+
+RE_BLOQUEO = re.compile(r'confirm you are human|are you a robot|access denied|captcha-delivery|geo\.captcha|'
+                        r'datadome|uso indebido|has sido bloqueado|just a moment|um momento|'
+                        r'checking your browser|cf-browser-verification', re.I)
+
+def get_reintento(session, url, headers, intentos=3):
+    """requests.get con reintentos solo ante fallos de conexion puntuales."""
+    for i in range(intentos):
+        try:
+            return session.get(url, headers=headers, timeout=20)
+        except req_mod.exceptions.RequestException as e:
+            if i == intentos - 1: raise
+            print(f'  fallo de conexion ({type(e).__name__}), reintento {i + 1}...')
+            time.sleep(8 * (i + 1))
+
+def _fecha(txt):
+    try: return datetime.strptime(txt or '', '%d/%m/%Y').date()
+    except ValueError: return None
+
+def dias_sin_verse(item):
+    f = _fecha(item.get('ultima_vez'))
+    return (date.today() - f).days if f else 0
 seen_urls = set()
 # Copia de la cache de ayer, para que los scrapers puedan saltarse trabajo que
 # ya hicieron (p.ej. ThinkSpain: no volver a visitar la ficha de un anuncio que
@@ -1169,6 +1221,11 @@ def limpiar_bajas(cache, urls_encontradas, portales_fallidos=None, portales_parc
                 # puede ser la que complete las 3 que dan de baja un anuncio.
                 if item.get('ausencias', 0) < 2:
                     item['ausencias'] = item.get('ausencias', 0) + 1
+                protegidos += 1
+                continue
+            # V2: los 'sin confirmar' no se dan de baja hasta llevar 60 dias sin
+            # verse, para que un dia bueno del portal no retire cientos de golpe.
+            if item.get('sin_confirmar') and dias_sin_verse(item) < DIAS_RETIRAR_SIN_CONFIRMAR:
                 protegidos += 1
                 continue
             ausencias = item.get('ausencias', 0) + 1
@@ -2151,6 +2208,16 @@ def scrape_milanuncios(driver_stealth, fuentes_override=None):
     SPAM_TRASPASOS = re.compile(r'buscamos|compramos|gesti[oo]n de venta|grupo inversor|\binversor\b|invertir|'
                       r'financiaci|habitaci[oo]n en|se necesita|\bempleo\b|'
                       r'camarer|recepcionist|reforma|se ofrece|dispongo de activos|activos y empresas|toda espa|cartera de', re.I)
+    # V2: palabras como "reforma", "alquiler" o "inversor" son normales en la
+    # descripcion de un hotel en venta. Ahora esas solo descartan si estan en el
+    # TITULO; en la descripcion solo descartan las de captacion de inmuebles.
+    SPAM_TITULO = re.compile(r'b[uú]squeda de|\bbusc(?:o|amos)\b|\bcompr(?:o|amos)\b|gesti[oó]n de venta|grupo inversor|se alquila|\balquiler\b|'
+                             r'alquilo|habitaci[oó]n en|se necesita|\bempleo\b|camarer|recepcionist|^reformas?\b|se ofrece|financiaci|'
+                             r'dispongo de activos|activos y empresas|cartera de', re.I)
+    SPAM_TITULO_TRASPASOS = re.compile(SPAM_TITULO.pattern.replace(r'se alquila|\balquiler\b|', '').replace('alquilo|', ''), re.I)
+    SPAM_TEXTO = re.compile(r'\bbuscamos (?:hotel|inmueble|activo|edificio)|\bcompramos\b|dispongo de activos|activos y empresas|'
+                            r'cartera de (?:activos|hoteles|inmuebles)|para grupo inversor|gesti[oó]n de venta', re.I)
+    descartados = []
     KEEP = re.compile(r'hotel|hostal|hostel|pensi[oo]n|albergue|apartahotel|casa rural|alojamiento', re.I)
     def pnum(s): s=re.sub(r'[^\d]','',s or ''); return int(s) if s else 0
     def tipo_ma(t):
@@ -2165,27 +2232,59 @@ def scrape_milanuncios(driver_stealth, fuentes_override=None):
     try: get_page(driver_stealth, BASE, wait=4)
     except: pass
 
+    # V2: antes se paraba tras 2 paginas sin hoteles nuevos, y una pagina sin
+    # tarjetas cortaba sin decir nada. Ahora se para cuando no hay ANUNCIOS nuevos
+    # (sean hotel o no), se baja la pagina para que carguen las tarjetas y siempre
+    # queda escrito el motivo. Ante un bloqueo se deja el portal: no se insiste.
+    MAX_PAGINAS = 2 if MODO_PRUEBA else 12
+    ids_vistos = set()
+    bloqueado = False
+    desc = {'sin palabra hotel': 0, 'filtro de spam': 0, 'sin precio o < 30.000': 0}
     for fuente in FUENTES:
-        sin_nuevos = 0
-        spam_activo = SPAM_TRASPASOS if fuente == FUENTES[0] else SPAM
-        for pagina in range(1, 41):        # hasta 40 páginas por fuente
+        if bloqueado: break
+        spam_titulo = SPAM_TITULO_TRASPASOS if fuente == FUENTES[0] else SPAM_TITULO
+        for pagina in range(1, MAX_PAGINAS + 1):
             sep = '&' if '?' in fuente else '?'
             url = fuente if pagina == 1 else f'{fuente}{sep}pagina={pagina}'
             try:
                 html = get_page(driver_stealth, url, wait=4)
                 if not html:
-                    break
-                low = html.lower()
-                if len(html) < 5000 or any(b in low for b in
-                        ['confirm you are human','are you a robot','access denied','datadome','geo.captcha']):
-                    print(f'  [Milanuncios] bloqueo en {url[-40:]}')
-                    time.sleep(random.uniform(18,28)); sin_nuevos += 1
-                    if sin_nuevos >= 2: break
-                    continue
-                soup = BeautifulSoup(html, 'lxml')
+                    anotar('Milanuncios', f'no carga {url[-40:]}'); break
+                html_cards = None
+                try:
+                    # La web solo pinta las tarjetas que estan a la vista: se baja
+                    # poco a poco y se van guardando todas las que aparecen.
+                    _acum = {}
+                    for _k in range(30):
+                        for _h in driver_stealth.execute_script(
+                                "return Array.from(document.querySelectorAll('article[class*=AdCard]')).map(a => a.outerHTML)") or []:
+                            _m = re.search(r'href="([^"?]+)', _h)
+                            if _m and len(_h) > len(_acum.get(_m.group(1), '')): _acum[_m.group(1)] = _h
+                        if driver_stealth.execute_script(
+                                'const y = window.scrollY; window.scrollBy(0, window.innerHeight * 0.7); '
+                                'return y + window.innerHeight >= document.body.scrollHeight - 5'): break
+                        time.sleep(random.uniform(0.5, 0.9))
+                    html = driver_stealth.page_source
+                    if _acum: html_cards = ''.join(_acum.values())
+                except Exception as e: print(f'  (aviso al bajar la pagina: {type(e).__name__})')
+                soup = BeautifulSoup(html_cards or html, 'lxml')
                 cards = soup.find_all('article', class_=re.compile(r'AdCard', re.I))
+                if pagina == 1 and 0 < len(cards) < 15:
+                    guardar_diag('Milanuncios', html)
+                    anotar('Milanuncios', f'solo {len(cards)} tarjetas en {url[-30:]}')
                 if not cards:
+                    if len(html) < 5000 or (len(html) < 30000 and RE_BLOQUEO.search(html)):
+                        guardar_diag('Milanuncios', html)
+                        anotar('Milanuncios', f'BLOQUEO en {url[-40:]}, dejo el portal por hoy')
+                        bloqueado = True
+                    elif pagina == 1:
+                        guardar_diag('Milanuncios', html)
+                        anotar('Milanuncios', f'sin tarjetas en {url[-40:]} (titulo: "{titulo_html(html)}")')
                     break
+                _ids = {a['href'].split('?')[0] for c in cards for a in [c.find('a', href=True)] if a}
+                nuevos_ids = _ids - ids_vistos
+                ids_vistos |= _ids
+                if not nuevos_ids: break      # todo repetido = fin de esta fuente
                 enc = 0
                 for card in cards:
                     a = card.find('a', href=True)
@@ -2198,10 +2297,15 @@ def scrape_milanuncios(driver_stealth, fuentes_override=None):
                     titulo = clean(t_el.get_text()) if t_el else ''
                     texto = clean(card.get_text(' '))
                     blob = titulo + ' ' + texto
-                    if not KEEP.search(blob) or spam_activo.search(blob): continue
+                    if not KEEP.search(blob): desc['sin palabra hotel'] += 1; continue
+                    _sp = spam_titulo.search(titulo) or SPAM_TEXTO.search(texto)
+                    if _sp:
+                        desc['filtro de spam'] += 1
+                        descartados.append(f'[{_sp.group(0)}] {titulo} | {texto[:200]} | {u}')
+                        continue
                     pe = next((e for e in card.find_all(True) if not e.find_all() and '€' in e.get_text()), None)
                     precio = clean(pe.get_text()) if pe else ''
-                    if pnum(precio) < 30000: continue
+                    if pnum(precio) < 30000: desc['sin precio o < 30.000'] += 1; continue
                     mm = re.search(r'([A-Za-zÀ-ÿ\.\-\' ]+?)\s*\(([A-Za-zÀ-ÿ\.\-\' ]+?)\)', texto)
                     loc = mm.group(1).strip() if mm else 'España'
                     item_ma = {
@@ -2226,17 +2330,27 @@ def scrape_milanuncios(driver_stealth, fuentes_override=None):
                         item_ma['operacion_detectada'] = 'traspaso'
                     added = add_listing(item_ma)
                     if added: enc += 1; total_ma += 1
-                if enc > 0:
-                    print(f'  {url[-35:]} p{pagina}: {enc} | Total MA: {total_ma}')
-                    sin_nuevos = 0
-                else:
-                    sin_nuevos += 1
-                if sin_nuevos >= 2: break     # 2 páginas seguidas sin nuevos = fin de esta fuente
+                print(f'  {url[-35:]} p{pagina}: {len(cards)} tarjetas, {len(nuevos_ids)} no vistas, {enc} hoteles | Total MA: {total_ma}')
             except Exception as e:
                 print(f'  Error Milanuncios p{pagina}: {e}'); break
             time.sleep(random.uniform(3, 6))   # ritmo rapido validado (0 bloqueos)
 
+    print(f'  Milanuncios: {len(ids_vistos)} anuncios revisados; descartados: {desc}')
+    try:
+        _d = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs', 'diagnostico')
+        os.makedirs(_d, exist_ok=True)
+        with open(os.path.join(_d, 'Milanuncios_descartados.txt'), 'w', encoding='utf-8') as _f:
+            _f.write('\n'.join(descartados))
+    except OSError: pass
     print(f'  Milanuncios TOTAL: {total_ma}')
+
+def es_alojamiento_ld(title, href):
+    """V2: decide solo por titulo y URL (el texto de alrededor mezcla anuncios vecinos)."""
+    from urllib.parse import unquote
+    t = (title + ' ' + unquote(href).rsplit('/', 1)[-1].replace('-', ' ')).lower()
+    if re.search(r'rodajes|alquiler garantizado|^castillos en el valle', t): return False
+    return bool(re.search(r'hotel|hostal|hostel|posada|parador|hospeder|albergue|casas? rural|complejo rural|agroturismo|'
+                          r'resort|pensi[oó]n|tur[ií]stic|alojamiento', t))
 
 def scrape_lancoisdoval(driver):
     print('\n→ Lançois Doval...')
@@ -2254,10 +2368,17 @@ def scrape_lancoisdoval(driver):
         f'{BASE}/hoteles-con-encanto-en-venta.html',
         f'{BASE}/venta-edificios-en-rentabilidad.html',
     ]
+    # V2: mas secciones (el catalogo general responde 403 y no se consulta). Como mezclan fincas y chalets,
+    # aqui solo se acepta si el propio titulo o la URL hablan de alojamiento.
+    paginas_extra = [f'{BASE}/casas-rurales-en-venta.html', f'{BASE}/palacios-en-venta.html',
+                     f'{BASE}/casas-senoriales-en-venta.html', f'{BASE}/edificios-en-venta.html',
+                     f'{BASE}/inversiones-inmobiliarias-en-espana.html']
+    RE_LD = re.compile(r'/?(?:[a-z]{0,3}\d+)-propiedad-', re.I)
     total_ld = 0
     session = req_mod.Session()
 
-    for url in paginas:
+    for url in paginas + paginas_extra:
+        time.sleep(random.uniform(1, 2))
         html = None
         for intento in range(2):
             try:
@@ -2272,7 +2393,7 @@ def scrape_lancoisdoval(driver):
                     print(f'  [Lançois Doval] intento 1 falló ({e}), reintentando...')
                     time.sleep(3)
                 else:
-                    print(f'  [Lançois Doval] fallo tras 2 intentos: {e}')
+                    anotar('Lançois Doval', f'sin conexion en {url[-40:]}: {type(e).__name__}')
 
         if not html:
             continue
@@ -2282,7 +2403,8 @@ def scrape_lancoisdoval(driver):
 
             # Enlaces de fichas individuales: patrón confirmado "ldNNNN-propiedad-...html"
             # (distinto de las "nota-de-prensa-...html" que son artículos, no fichas).
-            links = soup.find_all('a', href=re.compile(r'/ld\d+-propiedad-.*\.html$'))
+            links = soup.find_all('a', href=RE_LD)   # V2: tambien '322-propiedad-...', sin 'ld' o sin .html
+
 
             if not links:
                 # Cascada de respaldo por si el patrón de URL cambia
@@ -2297,7 +2419,7 @@ def scrape_lancoisdoval(driver):
             for a in links:
                 href = a.get('href', '')
                 if not href.startswith('http'):
-                    href = BASE + href
+                    href = BASE + '/' + href.lstrip('/')
                 href = href.split('?')[0].rstrip('/')
                 if href in vistos or href in seen_urls:
                     continue
@@ -2316,7 +2438,8 @@ def scrape_lancoisdoval(driver):
                 title = clean(a.get_text()) or clean(a.get('title', ''))
                 if not title or len(title) < 5:
                     # Fallback: derivar título desde la URL (slug legible)
-                    m = re.search(r'ld\d+-propiedad-(.+)\.html$', href)
+                    from urllib.parse import unquote
+                    m = re.search(r'\d+-propiedad-(.+?)(?:\.html)?$', unquote(href))
                     title = m.group(1).replace('-', ' ').title() if m else 'Propiedad en venta'
 
                 # Filtro ampliado: aceptamos también "turístic-/turistic-"
@@ -2324,7 +2447,7 @@ def scrape_lancoisdoval(driver):
                 # palabras de hotel — la página de "edificios en rentabilidad"
                 # tiene ese tipo de activo con frecuencia.
                 t_lower = (title + ' ' + texto_card[:200]).lower()
-                if not (_parece_hotel(title, texto_card[:200]) or 'turístic' in t_lower or 'turistic' in t_lower):
+                if not es_alojamiento_ld(title, href):
                     continue
 
                 pm = re.search(r'([\d][\d.,]*)\s*€', texto_card)
@@ -2696,26 +2819,43 @@ def scrape_supercasa(driver):
         'Referer': 'https://supercasa.pt/',
     }
     BASE = 'https://supercasa.pt'
-    # Intentamos primero sin zona (nacional) y si no, varias zonas grandes
-    # confirmadas por búsqueda como que sí tienen resultados de hotelaria.
-    urls = [
-        f'{BASE}/comprar-espacos_comerciais_ou_armazens/com-hotelaria',
-        f'{BASE}/comprar-espacos_comerciais_ou_armazens/lisboa/com-hotelaria',
-        f'{BASE}/comprar-espacos_comerciais_ou_armazens/porto-distrito/com-hotelaria',
-        f'{BASE}/comprar-espacos_comerciais_ou_armazens/porto/com-hotelaria',
-        f'{BASE}/comprar-espacos_comerciais_ou_armazens/lagos/com-hotelaria',
-        f'{BASE}/comprar-espacos_comerciais_ou_armazens/algarve/com-hotelaria',
-    ]
+    # V2: se recorre distrito a distrito y con paginacion (/pagina-2...).
+    DISTRITOS = ['lisboa', 'porto', 'faro', 'setubal', 'aveiro', 'braga', 'coimbra', 'leiria', 'santarem',
+                 'viseu', 'viana-do-castelo', 'vila-real', 'braganca', 'guarda', 'castelo-branco',
+                 'portalegre', 'evora', 'beja', 'madeira', 'sao-miguel', 'terceira']
+    if MODO_PRUEBA: DISTRITOS = ['faro', 'lisboa']
     total_sc = 0
+    fallos_seguidos = 0
+    cola = [(d, 1) for d in DISTRITOS]
+    vistos_sc = set()
 
-    for url in urls:
-        # Supercasa va con Cloudflare -> usamos el NAVEGADOR (driver), no requests
-        html = get_page(driver, url, wait=8)
-        if html and any(x in html.lower() for x in ['just a moment','um momento','checking your browser','cf-browser-verification']):
-            time.sleep(6)
-            html = get_page(driver, url, wait=6)   # reintento tras el reto Cloudflare
-        if not html:
+    while cola:
+        distrito, pagina = cola.pop(0)
+        url = f'{BASE}/comprar-espacos_comerciais_ou_armazens/{distrito}-distrito/com-hotelaria' + (f'/pagina-{pagina}' if pagina > 1 else '')
+        html = get_page(driver, url, wait=6)
+        # Las tarjetas tardan en pintarse: se espera hasta 15 s mas a que aparezcan.
+        for _ in range(5):
+            if html and re.search(r'/i\d{5,}', html): break
+            time.sleep(3)
+            try: html = driver.page_source
+            except Exception: html = None; break
+        ids_pagina = set(re.findall(r'venda-hotelaria[^"\'\s]*?/i(\d{5,})', html or ''))
+        if not ids_pagina:
+            sin_oferta = bool(html) and re.search(r'\b0 an[uú]ncios|n[aã]o encontr[aá]mos|sem resultados', html, re.I)
+            _bloq = bool(html) and bool(RE_BLOQUEO.search(html)) and len(html) < 30000
+            if not sin_oferta and pagina == 1 and (_bloq or total_sc == 0):
+                fallos_seguidos += 1
+                guardar_diag('Supercasa', html)
+                anotar('Supercasa', ('BLOQUEO' if _bloq else 'pagina sin anuncios')
+                       + f' en {distrito} (titulo: "{titulo_html(html)}")')
+                if fallos_seguidos >= 2:
+                    anotar('Supercasa', 'dos fallos seguidos, dejo el portal por hoy')
+                    break
             continue
+        fallos_seguidos = 0
+        if ids_pagina - vistos_sc and pagina < 12 and f'/pagina-{pagina + 1}' in html:
+            cola.insert(0, (distrito, pagina + 1))
+        vistos_sc |= ids_pagina
 
         try:
             soup = BeautifulSoup(html, 'lxml')
@@ -2723,9 +2863,9 @@ def scrape_supercasa(driver):
             cards = []
             estrategia = None
             for nombre, selector in [
-                ('article', lambda s: s.find_all('article')),
-                ('div.property', lambda s: s.find_all('div', class_=re.compile(r'property|listing|imovel|card', re.I))),
-                ('a href numérico', lambda s: s.find_all('a', href=re.compile(r'/\d{5,}'))),
+                ('article', lambda s: [c for c in s.find_all('article') if c.find('a', href=re.compile(r'/i\d{5,}'))]),
+                ('div.property', lambda s: [c for c in s.find_all('div', class_=re.compile(r'property|listing|imovel|card', re.I)) if len({re.search(r'/i(\d{5,})', x['href']).group(1) for x in c.find_all('a', href=re.compile(r'/i\d{5,}'))}) == 1]),
+                ('a href numérico', lambda s: s.find_all('a', href=re.compile(r'/i\d{5,}'))),
             ]:
                 encontrados = selector(soup)
                 if encontrados:
@@ -2739,7 +2879,7 @@ def scrape_supercasa(driver):
 
             nuevos_pagina = 0
             for card in cards:
-                a = card if card.name == 'a' else card.find('a', href=True)
+                a = card if card.name == 'a' else card.find('a', href=re.compile(r'/i\d{5,}'))
                 if not a or not a.get('href'):
                     continue
                 href = a.get('href', '')
@@ -2756,7 +2896,7 @@ def scrape_supercasa(driver):
                     continue
                 # "hotelaria" es la palabra que usa este portal — la sumamos
                 # a la validación estándar de _parece_hotel
-                if not (_parece_hotel(title, texto_card[:200]) or 'hotelaria' in texto_card[:200].lower()):
+                if not (_parece_hotel(title, texto_card[:200]) or 'hotelaria' in texto_card[:200].lower() or 'hotelaria' in href):
                     continue
 
                 pm = re.search(r'([\d][\d.,]*)\s*€', texto_card)
@@ -3070,32 +3210,43 @@ def scrape_nuroa(driver):
 # ══════════════════════════════════════════════════════
 def scrape_hotelsevende(driver):
     print('\n→ HotelSeVende...')
+    from urllib.parse import urljoin
     BASE = 'https://www.hotelsevende.es'
-    EXCLUDE = ['en-venta','tipo','pais','page','estado','norteamerica',
-               'inversion','contacto','about','alquiler','africa','asia',
-               'sudamerica','europa','blog','vender']
+    # V2: la web pagina ahora con ?offset=12, 24... (antes /page/N/). La lista
+    # antigua de exclusiones descartaba ademas fichas reales cuyo nombre
+    # contiene "en-venta". Ahora se reconoce la ficha por la forma de su URL.
+    RE_FICHA = re.compile(r'^https?://(?:www\.)?hotelsevende\.es/[^/?#]+/se-vende/espana/[^/?#]+/?$', re.I)
+    RE_CORTA = re.compile(r'^https?://(?:www\.)?hotelsevende\.es/(?!se-vende|sell-|vender-|venda-)(?=[^/?#]*-)(?=[^/?#]*(?:hotel|hostal|hostel|bed-and|-bb|guest))[^/?#]+/?$', re.I)
     total_hs = 0
     seen_hs = set()
-
-    # Recopilar links de las 11 páginas
     urls_fichas = []
-    for pagina in range(1, 12):
-        page_url = f'{BASE}/en-venta/pais/espana/' if pagina == 1 else f'{BASE}/en-venta/pais/espana/page/{pagina}/'
+    for pagina in range(0, 25):
+        page_url = f'{BASE}/en-venta/pais/espana/' + (f'?offset={pagina * 12}' if pagina else '')
         try:
-            html = get_page(driver, page_url, wait=3)
-            if not html: continue
+            html = get_page(driver, page_url, wait=4)
+            if not html:
+                anotar('HotelSeVende', f'la pagina {pagina + 1} no ha cargado'); break
             soup = BeautifulSoup(html, 'lxml')
-            for a in soup.find_all('a', href=re.compile(r'hotelsevende\.es')):
-                href = a.get('href','').rstrip('/') + '/'
-                if any(x in href for x in EXCLUDE): continue
-                if href.count('/') < 4: continue
-                if href not in seen_hs and href not in seen_urls:
-                    seen_hs.add(href)
-                    urls_fichas.append(href)
+            nuevos = 0
+            for a in soup.find_all('a', href=True):
+                href = urljoin(BASE, a['href']).split('#')[0].split('?')[0]
+                if not (RE_FICHA.match(href) or RE_CORTA.match(href)): continue
+                href = href.rstrip('/')
+                if href in seen_hs or href in seen_urls: continue
+                seen_hs.add(href); urls_fichas.append(href); nuevos += 1
+            print(f'  HotelSeVende p{pagina + 1}: {nuevos} fichas nuevas')
+            if not nuevos:
+                if pagina == 0:
+                    guardar_diag('HotelSeVende', html)
+                    anotar('HotelSeVende', ('BLOQUEO' if RE_BLOQUEO.search(html) else 'sin fichas en la primera pagina')
+                           + f' (titulo: "{titulo_html(html)}", {len(html)} caracteres)')
+                break
+            time.sleep(random.uniform(1.5, 3))
         except Exception as e:
-            print(f'  Error pag {pagina}: {e}')
+            anotar('HotelSeVende', f'error en p{pagina + 1}: {e}'); break
 
     print(f'  Links recopilados: {len(urls_fichas)}')
+    if MODO_PRUEBA: urls_fichas = urls_fichas[:5]
 
     # Entrar en cada ficha
     for href in urls_fichas:
@@ -3110,9 +3261,12 @@ def scrape_hotelsevende(driver):
             if not title or len(title) < 8: continue
 
             # Precio
-            pm = re.search(r'€([\d.,]+(?:\.\d{3})*)', soup.get_text())
+            # V2: la web escribe ahora "1.200.000 €" (antes "€1.200.000"). Se aceptan ambos.
+            _txt = soup.get_text(' ', strip=True).replace('\xa0', ' ')
+            pm = (re.search(r'Precio de venta\D{0,40}?(\d{1,3}(?:\.\d{3})+)', _txt, re.I)
+                  or re.search(r'(\d{1,3}(?:\.\d{3})+)(?:,\d+)?\s*€', _txt)
+                  or re.search(r'€\s*(\d{1,3}(?:\.\d{3})+)', _txt))
             price = f'€{pm.group(1)}' if pm else 'Precio a consultar'
-            if price == '€1': price = 'Precio a consultar'
 
             # Ciudad — <strong>Ciudad</strong> precedida por el valor
             loc = 'España'
@@ -3122,6 +3276,10 @@ def scrape_hotelsevende(driver):
                 if prev:
                     strong = prev.find('strong')
                     if strong: loc = clean(strong.get_text())
+            if loc == 'España':      # V2: ahora aparece como "Prenafeta · España"
+                for _t in soup.find_all(string=re.compile(r'·\s*España')):
+                    _l = clean(str(_t)).split('·')[0].strip()
+                    if 2 < len(_l) < 50: loc = _l; break
 
             # Descripción — párrafos (cada <p> real se conserva como su propio párrafo,
             # igual que se ve en la ficha de verdad, en vez de pegarlo todo seguido)
@@ -3428,7 +3586,7 @@ def scrape_ecourbanizacion(driver):
     for pagina in range(1, 11):
         url = BASE if pagina == 1 else f'{BASE}?paged={pagina}'
         try:
-            r = session.get(url, headers=HEADERS_EU, timeout=15)
+            r = get_reintento(session, url, HEADERS_EU)
             if r.status_code != 200:
                 print(f'  EcoUrbanización p{pagina}: status {r.status_code}, parando')
                 break
@@ -3451,10 +3609,11 @@ def scrape_ecourbanizacion(driver):
             print(f'  EcoUrbanización p{pagina}: {nuevos_pagina} fichas nuevas')
             time.sleep(random.uniform(1.5, 3))
         except Exception as e:
-            print(f'  EcoUrbanización error listado p{pagina}: {e}')
+            anotar('EcoUrbanización', f'error de conexion en p{pagina}: {type(e).__name__}')
             break
 
     print(f'  EcoUrbanización: {len(urls_listado)} fichas en el listado.')
+    if MODO_PRUEBA: urls_listado = urls_listado[:5]
 
     # ── PASO 2: entrar en cada ficha y sacar título/precio/descripción completa ──
     total_eu = 0
@@ -3687,6 +3846,56 @@ def scrape_inmoolaya(driver):
 
     print(f'  Inmo Olaya TOTAL: {total_io}')
 
+PORTALES_AUTOMATICOS = {'ThinkSpain', 'Lucas Fox', 'LuxuryEstate', 'NegociosEnVenta', 'HotelSeVende',
+                        'Lançois Doval', 'Casa Sapo', 'Supercasa', 'Roberto Beloki', 'Yaencontre', 'Idealista',
+                        'Milanuncios', 'Oi Real Estate', 'Engel & Völkers', 'EcoUrbanización', 'Inmo Olaya'}
+
+def driver_vivo(driver):
+    try:
+        driver.execute_script('return 1'); return True
+    except Exception:
+        return False
+
+def ejecutar_grupo(crear, tareas):
+    driver = None
+    try:
+        for nombre, fn in tareas:
+            try:
+                if driver is None or not driver_vivo(driver):
+                    if driver is not None:
+                        print('\n  Chrome se ha cerrado: abro otro para seguir.')
+                        try: driver.quit()
+                        except Exception: pass
+                    driver = crear()
+                fn(driver)
+            except Exception as e:
+                anotar(nombre, f'error: {str(e)[:150]}')
+    finally:
+        try: driver.quit()
+        except Exception: pass
+
+def resumen_portales(hoy, activos, fallidos, parciales):
+    print(f'\n{"=" * 78}\nRESUMEN POR PORTAL\n{"=" * 78}')
+    print(f'{"Portal":<20}{"Hoy":>6}{"Esperados":>11}   Estado')
+    for p in sorted(PORTALES_AUTOMATICOS, key=lambda x: -activos.get(x, 0)):
+        estado = 'FALLO' if p in fallidos or not hoy.get(p) else 'PARCIAL' if p in parciales else 'OK'
+        motivo = '; '.join(MOTIVOS.get(p, []))[:120]
+        print(f'{p:<20}{hoy.get(p, 0):>6}{activos.get(p, 0):>11}   {estado}{" - " + motivo if motivo else ""}')
+    print('=' * 78)
+
+def probar_portales():
+    print('MODO PRUEBA: no se guarda la cache, no se toca la web y no se sube nada.\n')
+    ejecutar_grupo(init_driver, [('HotelSeVende', scrape_hotelsevende), ('Lançois Doval', scrape_lancoisdoval)])
+    ejecutar_grupo(init_driver_stealth, [('Milanuncios', scrape_milanuncios)])
+    print(f'\n{"=" * 78}\nRESULTADO DE LA PRUEBA\n{"=" * 78}')
+    for p in ['HotelSeVende', 'Lançois Doval', 'Milanuncios']:
+        items = [x for x in found_listings if x.get('source') == p]
+        nuevos = sum(1 for x in items if x['url'] not in CACHE_PREVIA)
+        print(f'{p:<18}{len(items):>5} leidos ({nuevos} no estaban en la base)  {"; ".join(MOTIVOS.get(p, [])) or "sin avisos"}')
+        print(f'      con precio: {sum(1 for x in items if any(c.isdigit() for c in x.get("price") or ""))} de {len(items)}')
+        for x in items: print(f'      - {x["title"][:60]} | {x.get("price")} | {x["url"][:90]}')
+    print('\nPRUEBA TERMINADA. Ya puedes cerrar esta ventana.')
+
 if __name__ == '__main__':
     # ── Log en fichero, ADEMAS de la pantalla -- para poder ver como va
     # (o que ha fallado) una ejecucion que ha corrido sola, por ejemplo la
@@ -3711,13 +3920,34 @@ if __name__ == '__main__':
                     s.flush()
                 except Exception:
                     pass
+    if not MODO_PRUEBA and os.path.basename(os.path.abspath(__file__)).lower() != 'scraper.py':
+        print('Esta es la copia de prueba. Ejecutala con --probar (o con probar_v2.bat).')
+        sys.exit(1)
+    # V2: si la salida va a un fichero (tarea de las 10h), se copia tambien a la
+    # ventana negra para poder ver el progreso.
+    _consola = None
+    try:
+        if os.name == 'nt' and not sys.__stdout__.isatty():
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+            # Evita que un clic en la ventana (modo seleccion) deje el programa en pausa.
+            _k = ctypes.windll.kernel32
+            _k.GetStdHandle.restype = ctypes.c_void_p
+            _h = ctypes.c_void_p(_k.GetStdHandle(-10))
+            _modo = ctypes.c_ulong()
+            if _k.GetConsoleMode(_h, ctypes.byref(_modo)):
+                _k.SetConsoleMode(_h, (_modo.value & ~0x40) | 0x80)
+            _consola = open('CONOUT$', 'w', encoding='utf-8', errors='replace', buffering=1)
+    except Exception:
+        _consola = None
+    _extra = [_consola] if _consola else []
     try:
         _LOGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs')
         os.makedirs(_LOGS_DIR, exist_ok=True)
-        _log_path = os.path.join(_LOGS_DIR, f'scraper_{datetime.now().strftime("%Y-%m-%d_%H-%M-%S")}.log')
+        _log_path = os.path.join(_LOGS_DIR, f'{"prueba" if MODO_PRUEBA else "scraper"}_{datetime.now().strftime("%Y-%m-%d_%H-%M-%S")}.log')
         _log_file = open(_log_path, 'w', encoding='utf-8', buffering=1)
-        sys.stdout = _Tee(sys.__stdout__, _log_file)
-        sys.stderr = _Tee(sys.__stderr__, _log_file)
+        sys.stdout = _Tee(sys.__stdout__, _log_file, *_extra)
+        sys.stderr = _Tee(sys.__stderr__, _log_file, *_extra)
         # Solo guardamos los ultimos 20 logs -- borramos los mas antiguos.
         _logs_viejos = sorted(
             (f for f in os.listdir(_LOGS_DIR) if f.startswith('scraper_') and f.endswith('.log')),
@@ -3733,6 +3963,11 @@ if __name__ == '__main__':
 
     cache = load_cache()
     CACHE_PREVIA.update(cache)
+
+    if MODO_PRUEBA:
+        probar_portales()
+        sys.exit(0)
+
     driver = init_driver()
 
     # ── GRUPO 1: ThinkSpain + LucasFox (Chrome 1) ──────
@@ -3756,57 +3991,26 @@ if __name__ == '__main__':
         try: driver2.quit()
         except: pass
 
-    # ── GRUPO 3: NegociosEnVenta + HotelSeVende (Chrome 3) ──
+    # ── GRUPO 3 y 4: si Chrome se cierra a mitad, se abre otro para el resto ──
+    # (Hispacasas quitado en V2: 0 anuncios en 62 ejecuciones, su servidor no responde.
+    #  Nuroa sigue desactivado: siempre 0.)
     print('\nIniciando Chrome 3...')
-    driver3 = init_driver()
-    try:
-        try: scrape_negociosenventa(driver3)
-        except Exception as e: print(f'Error NegociosEnVenta: {e}')
-
-        try: scrape_negociosenventa_traspasos(driver3)
-        except Exception as e: print(f'Error NegociosEnVenta (traspasos): {e}')
-
-        try: scrape_hotelsevende(driver3)
-        except Exception as e: print(f'Error HotelSeVende: {e}')
-
-        try: scrape_hispacasas(driver3)
-        except Exception as e: print(f'Error Hispacasas: {e}')
-
-        try: scrape_lancoisdoval(driver3)
-        except Exception as e: print(f'Error Lançois Doval: {e}')
-
-        try: scrape_casasapo(driver3)
-        except Exception as e: print(f'Error Casa Sapo: {e}')
-
-        try: scrape_supercasa(driver3)
-        except Exception as e: print(f'Error Supercasa: {e}')
-
-        try: scrape_robertobeloki(driver3)
-        except Exception as e: print(f'Error Roberto Beloki: {e}')
-
-        # Nuroa DESACTIVADO: solo busca edificios turísticos, que no hay en venta (siempre 0)
-
-        try: scrape_yaencontre(driver3)
-        except Exception as e: print(f'Error Yaencontre: {e}')
-    finally:
-        try: driver3.quit()
-        except: pass
-
-    # ── GRUPO 4: Idealista + Milanuncios (Chrome 4 stealth) ──
+    ejecutar_grupo(init_driver, [
+        ('NegociosEnVenta', scrape_negociosenventa),
+        ('NegociosEnVenta (traspasos)', scrape_negociosenventa_traspasos),
+        ('HotelSeVende', scrape_hotelsevende),
+        ('Lançois Doval', scrape_lancoisdoval),
+        ('Casa Sapo', scrape_casasapo),
+        ('Supercasa', scrape_supercasa),
+        ('Roberto Beloki', scrape_robertobeloki),
+        ('Yaencontre', scrape_yaencontre),
+    ])
     print('\nIniciando Chrome 4 para Idealista y Milanuncios...')
-    driver4 = init_driver_stealth()
-    try:
-        try: scrape_idealista(driver4)
-        except Exception as e: print(f'Error Idealista: {e}')
-
-        try: scrape_idealista_traspasos(driver4, calentar=False)
-        except Exception as e: print(f'Error Idealista (traspasos): {e}')
-
-        try: scrape_milanuncios(driver4)
-        except Exception as e: print(f'Error Milanuncios: {e}')
-    finally:
-        try: driver4.quit()
-        except: pass
+    ejecutar_grupo(init_driver_stealth, [
+        ('Idealista', scrape_idealista),
+        ('Idealista (traspasos)', lambda d: scrape_idealista_traspasos(d, calentar=False)),
+        ('Milanuncios', scrape_milanuncios),
+    ])
 
     # ── GRUPO 3: Sin Chrome (requests) ──────────────────
     try: scrape_oirealestate(None)
@@ -3833,7 +4037,9 @@ if __name__ == '__main__':
             cache_nuevo[url_key] = item
             nuevos += 1
         else:
-            cache_nuevo[url_key]['price']       = item.get('price', cache_nuevo[url_key].get('price',''))
+            # V2: no perder un precio conocido si hoy no se ha podido leer.
+            if re.search(r'\d', item.get('price') or '') or not re.search(r'\d', cache_nuevo[url_key].get('price') or ''):
+                cache_nuevo[url_key]['price']       = item.get('price', cache_nuevo[url_key].get('price',''))
             _desc_nueva = item.get('description') or ''
             _desc_vieja = cache_nuevo[url_key].get('description') or ''
             # No pisar una descripcion ya guardada con una vacia por un
@@ -3850,6 +4056,23 @@ if __name__ == '__main__':
             for _k in ('rooms', 'm2', 'beds', 'bathrooms', 'fotos_url', 'operacion_detectada'):
                 if item.get(_k):
                     cache_nuevo[url_key][_k] = item[_k]
+
+    # V2: fecha en que cada anuncio se vio de verdad por ultima vez.
+    _semilla = {}
+    _ruta_sem = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ultima_vez_inicial.json')
+    if os.path.exists(_ruta_sem):
+        with open(_ruta_sem, 'r', encoding='utf-8') as _f: _semilla = json.load(_f)
+    for _u, _it in cache_nuevo.items():
+        if _u in urls_encontradas:
+            _it['ultima_vez'] = TODAY
+            _it.pop('sin_confirmar', None)
+        else:
+            if not _it.get('ultima_vez'): _it['ultima_vez'] = _semilla.get(_u, TODAY)
+            if (_it.get('estado') != 'Retirado' and _it.get('source') in PORTALES_AUTOMATICOS
+                    and dias_sin_verse(_it) >= DIAS_SIN_CONFIRMAR):
+                _it['sin_confirmar'] = True
+            else:
+                _it.pop('sin_confirmar', None)
 
     # Backfill: anuncios guardados ANTES de tener el campo 'tipo' (o 'estado')
     # los clasificamos ahora, para que el Excel/JSON completo quede coherente,
@@ -3936,7 +4159,7 @@ if __name__ == '__main__':
     activos_cache = {}
     for item in cache.values():
         src = item.get('source', '')
-        if src and item.get('estado') != 'Retirado':
+        if src and item.get('estado') != 'Retirado' and not item.get('sin_confirmar'):
             activos_cache[src] = activos_cache.get(src, 0) + 1
     portales_parciales = {
         fuente for fuente, n_act in activos_cache.items()
@@ -3946,6 +4169,8 @@ if __name__ == '__main__':
     if portales_parciales:
         print(f'  \u26a0\ufe0f Portales con muchos menos anuncios de lo normal hoy (ausencias no fiables): '
               + ', '.join(f"{f} ({fuentes_hoy.get(f,0)}/{activos_cache[f]})" for f in sorted(portales_parciales)))
+
+    resumen_portales(fuentes_hoy, activos_cache, portales_fallidos, portales_parciales)
 
     print('\nRevisando bajas...')
     cache_nuevo = limpiar_bajas(cache_nuevo, urls_encontradas, portales_fallidos, portales_parciales)
@@ -3972,6 +4197,8 @@ if __name__ == '__main__':
     print(f'\n{"="*50}')
     print(f'TOTAL ANUNCIOS: {len(todos)}  (activos: {len(todos_activos)} | retirados histórico: {len(retirados_hist)})')
     print('='*50)
+
+    print(f'Sin confirmar (activos no vistos en {DIAS_SIN_CONFIRMAR}+ dias): {sum(1 for h in todos_activos if h.get("sin_confirmar"))}')
 
     # Cruce automático con licencias turísticas oficiales -- se hace aquí,
     # cada vez que se scrapea, en vez de dejarlo solo para cuando alguien
@@ -4020,4 +4247,6 @@ if __name__ == '__main__':
         print('\nEjecutando en GitHub Actions: el commit y push los hace el propio workflow (scrape.yml).')
     else:
         subir_github(len(todos))
-        input('\nPresiona Enter para cerrar...')
+        print('\nTERMINADO. Ya puedes cerrar esta ventana (o pulsar Enter).')
+        try: input()
+        except EOFError: pass
