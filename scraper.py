@@ -2211,7 +2211,7 @@ def scrape_milanuncios(driver_stealth, fuentes_override=None):
     # V2: palabras como "reforma", "alquiler" o "inversor" son normales en la
     # descripcion de un hotel en venta. Ahora esas solo descartan si estan en el
     # TITULO; en la descripcion solo descartan las de captacion de inmuebles.
-    SPAM_TITULO = re.compile(r'b[uú]squeda de|\bbusc(?:o|amos)\b|\bcompr(?:o|amos)\b|gesti[oó]n de venta|grupo inversor|se alquila|\balquiler\b|'
+    SPAM_TITULO = re.compile(r'^cr[eé]dito|pr[eé]stamo|\bnaves? (?:comercial|industrial)|empresas y proyectos|b[uú]squeda de|\bbusc(?:o|amos)\b|\bcompr(?:o|amos)\b|gesti[oó]n de venta|grupo inversor|se alquila|\balquiler\b|'
                              r'alquilo|habitaci[oó]n en|se necesita|\bempleo\b|camarer|recepcionist|^reformas?\b|se ofrece|financiaci|'
                              r'dispongo de activos|activos y empresas|cartera de', re.I)
     SPAM_TITULO_TRASPASOS = re.compile(SPAM_TITULO.pattern.replace(r'se alquila|\balquiler\b|', '').replace('alquilo|', ''), re.I)

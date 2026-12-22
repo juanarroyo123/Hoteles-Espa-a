@@ -26,6 +26,7 @@ Estado de las fuentes (ir ampliando esta lista según se vayan añadiendo):
   ⏳ Andalucía    — API JSON, mapeo sin confirmar todavía (pendiente de prueba)
   ⏳ Resto de CCAA — pendientes, se añaden una a una
 """
+import os
 import csv
 import io
 import json
@@ -121,6 +122,11 @@ def descargar_texto(url, encoding_probable='utf-8', reintentos=4, timeout=30):
     for intento in range(reintentos):
         try:
             r = session.get(url, headers=HEADERS, timeout=timeout)
+            if r.status_code == 200 and re.match(rb'\s*(?:\xef\xbb\xbf)?\s*<(?:!doctype html|html)', r.content[:300], re.I):
+                # 22/12/2026: Castilla-La Mancha devolvia una pagina web con status
+                # 200 y cada linea acababa guardada como una licencia vacia.
+                print(f'  [{url[:70]}] ha devuelto una pagina web en vez de datos')
+                return None
             if r.status_code == 200:
                 # Los portales de datos abiertos a veces mandan mal la
                 # cabecera de encoding. Cascada: el declarado -> windows-1252
@@ -2404,6 +2410,32 @@ def descargar_asturias():
     return registros
 
 
+def proteger_con_anteriores(todos, ruta='licencias_completo.json'):
+    """Quita filas vacias y, si una provincia que antes tenia datos hoy viene a
+    cero o con menos del 60%, conserva las licencias de la vez anterior."""
+    txt = lambda v: str(v or '').strip()
+    limpios = [r for r in todos if any(txt(v) for v in r.values())]
+    if len(limpios) != len(todos):
+        print(f'  Descartadas {len(todos) - len(limpios)} filas totalmente vacias')
+    if not os.path.exists(ruta): return limpios
+    try:
+        with open(ruta, 'r', encoding='utf-8') as f: previo = json.load(f)
+        antes = {}
+        for fila in previo['filas']:
+            d = dict(zip(previo['columnas'], fila))
+            if txt(d.get('provincia')): antes.setdefault(txt(d['provincia']), []).append(d)
+        ahora = {}
+        for reg in limpios: ahora[txt(reg.get('provincia'))] = ahora.get(txt(reg.get('provincia')), 0) + 1
+        recuperar = {p for p, filas in antes.items() if len(filas) >= 20 and ahora.get(p, 0) < 0.6 * len(filas)}
+        for p in sorted(recuperar):
+            print(f'  \u26a0\ufe0f  {p}: hoy {ahora.get(p, 0)}, antes {len(antes[p])} -> se conservan los datos anteriores')
+        limpios = [reg for reg in limpios if txt(reg.get('provincia')) not in recuperar]
+        for p in recuperar: limpios.extend(antes[p])
+    except Exception as e:
+        print(f'  Aviso: no se pudieron comparar las licencias anteriores ({e})')
+    return limpios
+
+
 def main():
     print('=== Descarga de licencias turísticas oficiales ===\n')
 
@@ -2426,6 +2458,7 @@ def main():
     todos.extend(descargar_cantabria())
     todos.extend(descargar_larioja())
     todos.extend(descargar_asturias())
+    todos = proteger_con_anteriores(todos)
 
     # TODO: pendiente de fuente automatizable real:
     #   - Baleares: Eivissa/Formentera. Comprobado el 2026-09-11 -- no hay
@@ -2474,7 +2507,7 @@ def main():
 
     # Ordenamos por provincia/municipio para que el archivo completo ya
     # salga legible sin que haga falta procesarlo más.
-    todos.sort(key=lambda r: (r.get('provincia', ''), r.get('municipio', '')))
+    todos.sort(key=lambda r: (not r.get('provincia'), r.get('provincia', ''), r.get('municipio', '')))
 
     # Tu base de datos nacional completa (las 17 CCAA). En formato
     # compacto (cabecera + filas) cabe con margen bajo el límite de
